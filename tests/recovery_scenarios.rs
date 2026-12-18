@@ -114,3 +114,45 @@ fn scenario_4_collateral_mutation_and_unavailable_readback_fail_closed() {
     assert_eq!(rb.status, IntentPhase::EscalatedUncertain);
     assert_eq!(srv_unavail.write_attempts(), 0, "pre-write verification failed closed");
 }
+
+#[test]
+fn scenario_5_reused_idempotency_key_skips_duplicate_dispatch() {
+    let srv = MockGiteaServer::start(seed(), FaultMode::None);
+    let wal_path = env::temp_dir().join("oi_kit_commit_t5.jsonl");
+    let _ = std::fs::remove_file(&wal_path);
+    let wal = WriteAheadLog::open(&wal_path).unwrap();
+
+    let g = grant("t5-same-key");
+    let r1 = run_protected_commit(srv.addr(), &wal, &g, false);
+    assert_eq!(r1.status, IntentPhase::VerifiedCommit);
+    assert_eq!(srv.write_attempts(), 1);
+
+    // Second call with the same grant and WAL must reconcile without sending another POST
+    let r2 = run_protected_commit(srv.addr(), &wal, &g, false);
+    assert_eq!(r2.status, IntentPhase::ReconciledCommit);
+    assert_eq!(srv.write_attempts(), 1, "reused key must not re-dispatch");
+    assert_eq!(srv.snapshot_issues().len(), 2);
+}
+
+#[test]
+fn scenario_6_unwritable_wal_blocks_dispatch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let srv = MockGiteaServer::start(seed(), FaultMode::None);
+    let wal_path = env::temp_dir().join("oi_kit_commit_t6_readonly.jsonl");
+    let _ = std::fs::remove_file(&wal_path);
+    let wal = WriteAheadLog::open(&wal_path).unwrap();
+    let mut perms = std::fs::metadata(&wal_path).unwrap().permissions();
+    perms.set_mode(0o444);
+    std::fs::set_permissions(&wal_path, perms).unwrap();
+
+    let r = run_protected_commit(srv.addr(), &wal, &grant("t6-ro"), false);
+    // Restore permissions for cleanup
+    let mut perms = std::fs::metadata(&wal_path).unwrap().permissions();
+    perms.set_mode(0o644);
+    let _ = std::fs::set_permissions(&wal_path, perms);
+    let _ = std::fs::remove_file(&wal_path);
+
+    assert_eq!(r.status, IntentPhase::EscalatedUncertain);
+    assert_eq!(srv.write_attempts(), 0, "WAL write failure must block dispatch");
+}

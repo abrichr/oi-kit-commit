@@ -89,7 +89,7 @@ fn main() {
 
         println!("{:<28} | {:<24} | {:<32}", label, base_col, prot_col);
         if matches!(fault, FaultMode::DropAckAfterSave | FaultMode::CollateralMutation) {
-            println!("   └─ signed receipt: {}\n", serde_json::to_string(&receipt).unwrap());
+            println!("   └─ receipt (unkeyed sha256): {}\n", serde_json::to_string(&receipt).unwrap());
         }
     }
 

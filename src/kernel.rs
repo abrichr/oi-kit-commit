@@ -77,11 +77,12 @@ pub fn run_unguarded_agent(addr: SocketAddr, req: &CreateIssueRequest) -> (bool,
 }
 
 /// Protected `oi-kit-commit` execution:
-/// 1. Independent pre-state snapshot + frame baseline
-/// 2. Durable WAL intent record BEFORE transport dispatch
-/// 3. Single write dispatch (NEVER blind-retries after dropped ack)
-/// 4. Independent out-of-band read-back verification + frame-condition check
-/// 5. Reconcile already-persisted write, bounded safe retry only on proven absence, or fail-closed escalation.
+/// 1. Check WAL for prior attempts with the same idempotency key (restart/reuse safety)
+/// 2. Independent pre-state snapshot + frame baseline
+/// 3. Durable WAL intent record BEFORE transport dispatch (fails closed on WAL error)
+/// 4. Single write dispatch (NEVER blind-retries after dropped ack)
+/// 5. Independent out-of-band read-back verification + frame-condition check
+/// 6. Reconcile already-persisted write, bounded safe retry only on proven absence, or fail-closed escalation.
 pub fn run_protected_commit(
     addr: SocketAddr,
     wal: &WriteAheadLog,
@@ -89,6 +90,98 @@ pub fn run_protected_commit(
     allow_retry_on_proven_absence: bool,
 ) -> ExecutionReceipt {
     let intent_id = format!("intent-{}", grant.idempotency_key);
+
+    // 0. Check WAL for an existing attempt under this idempotency key before doing anything
+    match wal.latest_for_key(&grant.idempotency_key) {
+        Err(err) => {
+            return ExecutionReceipt::finalized(
+                intent_id,
+                grant.idempotency_key.clone(),
+                IntentPhase::EscalatedUncertain,
+                "unavailable".to_string(),
+                None,
+                None,
+                format!("WAL read failed before dispatch ({err}); halted fail-closed"),
+            );
+        }
+        Ok(Some(prev)) => match prev.phase {
+            IntentPhase::VerifiedCommit | IntentPhase::ReconciledCommit => {
+                let post_hash = http_get_issues(addr).ok().map(|l| state_digest(&l));
+                return ExecutionReceipt::finalized(
+                    intent_id,
+                    grant.idempotency_key.clone(),
+                    IntentPhase::ReconciledCommit,
+                    prev.pre_state_hash,
+                    post_hash,
+                    None,
+                    "idempotency key already committed in WAL; skipped duplicate dispatch".to_string(),
+                );
+            }
+            IntentPhase::Dispatched => {
+                // Prior process crashed mid-flight: reconcile out-of-band without re-dispatching
+                return match http_get_issues(addr) {
+                    Ok(list) => {
+                        let post_hash = state_digest(&list);
+                        let found = list.iter().find(|i| {
+                            i.title == grant.create_issue.title
+                                && i.body == grant.create_issue.body
+                                && i.label == grant.create_issue.label
+                        });
+                        if let Some(issue) = found {
+                            let detail = format!(
+                                "restart recovery: WAL showed in-flight dispatch; out-of-band GET found issue #{} -> reconciled without re-dispatch",
+                                issue.id
+                            );
+                            record_phase(wal, grant, &intent_id, &prev.pre_state_hash, IntentPhase::ReconciledCommit, &detail);
+                            ExecutionReceipt::finalized(
+                                intent_id,
+                                grant.idempotency_key.clone(),
+                                IntentPhase::ReconciledCommit,
+                                prev.pre_state_hash,
+                                Some(post_hash),
+                                Some(issue.id),
+                                detail,
+                            )
+                        } else {
+                            let detail = "restart recovery: WAL showed in-flight dispatch but target issue not found -> escalated without blind retry".to_string();
+                            record_phase(wal, grant, &intent_id, &prev.pre_state_hash, IntentPhase::EscalatedUncertain, &detail);
+                            ExecutionReceipt::finalized(
+                                intent_id,
+                                grant.idempotency_key.clone(),
+                                IntentPhase::EscalatedUncertain,
+                                prev.pre_state_hash,
+                                Some(post_hash),
+                                None,
+                                detail,
+                            )
+                        }
+                    }
+                    Err(err) => ExecutionReceipt::finalized(
+                        intent_id,
+                        grant.idempotency_key.clone(),
+                        IntentPhase::EscalatedUncertain,
+                        prev.pre_state_hash,
+                        None,
+                        None,
+                        format!("restart recovery read-back failed ({err}); halted fail-closed"),
+                    ),
+                };
+            }
+            IntentPhase::RefusedFrameViolation | IntentPhase::EscalatedUncertain => {
+                return ExecutionReceipt::finalized(
+                    intent_id,
+                    grant.idempotency_key.clone(),
+                    prev.phase,
+                    prev.pre_state_hash,
+                    None,
+                    None,
+                    "prior attempt for this key ended in refusal/escalation; requires new approval".to_string(),
+                );
+            }
+            IntentPhase::Prepared | IntentPhase::NotApplied => {}
+        },
+        Ok(None) => {}
+    }
 
     // 1. Pre-state read-back (outside the acting tool's response stream)
     let pre_issues = match http_get_issues(addr) {
@@ -108,8 +201,8 @@ pub fn run_protected_commit(
     };
     let pre_hash = state_digest(&pre_issues);
 
-    // 2. Record durable intent BEFORE sending any state-changing request
-    let _ = wal.append(&WalEntry {
+    // 2. Record durable intent BEFORE sending any state-changing request (fail closed on WAL error)
+    if let Err(err) = wal.append(&WalEntry {
         intent_id: intent_id.clone(),
         idempotency_key: grant.idempotency_key.clone(),
         action: "create_issue".to_string(),
@@ -118,10 +211,20 @@ pub fn run_protected_commit(
         pre_state_hash: pre_hash.clone(),
         phase: IntentPhase::Prepared,
         detail: format!("authorized by {}", grant.principal),
-    });
+    }) {
+        return ExecutionReceipt::finalized(
+            intent_id,
+            grant.idempotency_key.clone(),
+            IntentPhase::EscalatedUncertain,
+            pre_hash,
+            None,
+            None,
+            format!("WAL write failed before dispatch ({err}); halted fail-closed"),
+        );
+    }
 
-    // 3. Dispatch once (marking Dispatched in WAL first so crash recovery knows a write may be in flight)
-    let _ = wal.append(&WalEntry {
+    // 3. Mark Dispatched in WAL BEFORE transport write (fail closed on WAL error)
+    if let Err(err) = wal.append(&WalEntry {
         intent_id: intent_id.clone(),
         idempotency_key: grant.idempotency_key.clone(),
         action: "create_issue".to_string(),
@@ -130,7 +233,17 @@ pub fn run_protected_commit(
         pre_state_hash: pre_hash.clone(),
         phase: IntentPhase::Dispatched,
         detail: "single write dispatched".to_string(),
-    });
+    }) {
+        return ExecutionReceipt::finalized(
+            intent_id,
+            grant.idempotency_key.clone(),
+            IntentPhase::EscalatedUncertain,
+            pre_hash,
+            None,
+            None,
+            format!("WAL dispatch log failed ({err}); halted fail-closed"),
+        );
+    }
     let dispatch_res = http_post_issue(addr, &grant.create_issue);
 
     // 4. Independent out-of-band verification (runs whether dispatch succeeded OR dropped!)
