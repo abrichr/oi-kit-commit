@@ -1,5 +1,6 @@
 //! Append-only JSONL Write-Ahead Log (WAL) for durable action intent across crashes/restarts.
 
+use crate::mock_gitea::Issue;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -24,6 +25,13 @@ pub struct WalEntry {
     pub target_resource: String,
     pub expected_title: String,
     pub pre_state_hash: String,
+    /// Pre-dispatch snapshot persisted in the WAL so crash recovery only attributes
+    /// newly created records and can enforce frame conditions across process restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_state_issues: Option<Vec<Issue>>,
+    /// Attributed record ID once a commit is verified or reconciled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_issue_id: Option<u64>,
     pub phase: IntentPhase,
     pub detail: String,
 }

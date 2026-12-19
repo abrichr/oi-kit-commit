@@ -8,8 +8,10 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Issue {
@@ -40,6 +42,12 @@ struct ServerState {
     fault: Option<FaultMode>,
     fault_armed: bool,
     write_attempts: usize,
+    /// Optional synchronization hook fired during an armed fault so tests can deterministically
+    /// SIGKILL a child process mid-flight without sleeping.
+    fault_signal: Option<Sender<()>>,
+    /// If true while a fault hook is set, hold the TCP connection open until the client dies
+    /// (e.g. SIGKILL) or the server shuts down.
+    hold_connection_on_fault: bool,
 }
 
 pub struct MockGiteaServer {
@@ -51,6 +59,25 @@ pub struct MockGiteaServer {
 
 impl MockGiteaServer {
     pub fn start(seed_issues: Vec<Issue>, fault: FaultMode) -> Self {
+        Self::start_internal(seed_issues, fault, None, false)
+    }
+
+    /// Starts a server that signals `fault_signal` at the exact fault injection point and holds
+    /// the socket open until the peer disconnects (used by real OS SIGKILL crash tests).
+    pub fn start_with_crash_barrier(
+        seed_issues: Vec<Issue>,
+        fault: FaultMode,
+        fault_signal: Sender<()>,
+    ) -> Self {
+        Self::start_internal(seed_issues, fault, Some(fault_signal), true)
+    }
+
+    fn start_internal(
+        seed_issues: Vec<Issue>,
+        fault: FaultMode,
+        fault_signal: Option<Sender<()>>,
+        hold_connection_on_fault: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local synthetic server");
         let addr = listener.local_addr().unwrap();
         let next_id = seed_issues.iter().map(|i| i.id).max().unwrap_or(0) + 1;
@@ -60,6 +87,8 @@ impl MockGiteaServer {
             fault: Some(fault),
             fault_armed: true,
             write_attempts: 0,
+            fault_signal,
+            hold_connection_on_fault,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -71,7 +100,9 @@ impl MockGiteaServer {
                     break;
                 }
                 if let Ok(stream) = stream {
-                    handle_connection(stream, &st);
+                    let st_conn = Arc::clone(&st);
+                    let sd_conn = Arc::clone(&sd);
+                    handle_connection(stream, &st_conn, &sd_conn);
                 }
             }
         });
@@ -121,7 +152,11 @@ pub fn state_digest(issues: &[Issue]) -> String {
     hex::encode(hasher.finalize())[..16].to_string()
 }
 
-fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ServerState>>) {
+fn handle_connection(
+    mut stream: TcpStream,
+    state: &Arc<Mutex<ServerState>>,
+    shutdown: &Arc<AtomicBool>,
+) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
@@ -180,69 +215,104 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ServerState>>) {
             }
         };
 
-        let mut st = state.lock().unwrap();
-        st.write_attempts += 1;
-        let active_fault = if st.fault_armed {
-            st.fault_armed = false;
-            st.fault.unwrap_or(FaultMode::None)
-        } else {
-            FaultMode::None
+        let (active_fault, signal_tx, hold_conn) = {
+            let mut st = state.lock().unwrap();
+            st.write_attempts += 1;
+            let active_fault = if st.fault_armed {
+                st.fault_armed = false;
+                st.fault.unwrap_or(FaultMode::None)
+            } else {
+                FaultMode::None
+            };
+            let signal_tx = if matches!(
+                active_fault,
+                FaultMode::DropBeforeSave | FaultMode::DropAckAfterSave
+            ) {
+                st.fault_signal.take()
+            } else {
+                None
+            };
+            let hold_conn = st.hold_connection_on_fault && signal_tx.is_some();
+
+            match active_fault {
+                FaultMode::DropBeforeSave => {
+                    // Do not mutate store
+                }
+                FaultMode::DropAckAfterSave => {
+                    let id = st.next_id;
+                    st.next_id += 1;
+                    st.issues.push(Issue {
+                        id,
+                        title: req.title,
+                        body: req.body,
+                        label: req.label,
+                    });
+                    // Commit succeeded on server; response will be withheld
+                }
+                FaultMode::CollateralMutation => {
+                    let id = st.next_id;
+                    st.next_id += 1;
+                    st.issues.push(Issue {
+                        id,
+                        title: req.title,
+                        body: req.body,
+                        label: req.label,
+                    });
+                    // Unauthorized side effect on an existing protected record
+                    if let Some(existing) = st.issues.first_mut() {
+                        existing.label = "CORRUPTED_BY_COLLATERAL_WRITE".to_string();
+                    }
+                    let created = st.issues.last().unwrap().clone();
+                    let json = serde_json::to_string(&created).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                FaultMode::None | FaultMode::ReadBackUnavailable => {
+                    let id = st.next_id;
+                    st.next_id += 1;
+                    let created = Issue {
+                        id,
+                        title: req.title,
+                        body: req.body,
+                        label: req.label,
+                    };
+                    st.issues.push(created.clone());
+                    let json = serde_json::to_string(&created).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+            (active_fault, signal_tx, hold_conn)
         };
 
-        match active_fault {
-            FaultMode::DropBeforeSave => {
-                // Close immediately before mutating store
-            }
-            FaultMode::DropAckAfterSave => {
-                let id = st.next_id;
-                st.next_id += 1;
-                st.issues.push(Issue {
-                    id,
-                    title: req.title,
-                    body: req.body,
-                    label: req.label,
-                });
-                // Commit succeeded on server, now abruptly drop connection without HTTP response
-            }
-            FaultMode::CollateralMutation => {
-                let id = st.next_id;
-                st.next_id += 1;
-                st.issues.push(Issue {
-                    id,
-                    title: req.title,
-                    body: req.body,
-                    label: req.label,
-                });
-                // Unauthorized side effect on an existing protected record
-                if let Some(existing) = st.issues.first_mut() {
-                    existing.label = "CORRUPTED_BY_COLLATERAL_WRITE".to_string();
+        // Release mutex BEFORE signaling test harness or waiting for client SIGKILL
+        if let Some(tx) = signal_tx {
+            let _ = tx.send(());
+        }
+        if hold_conn && matches!(active_fault, FaultMode::DropBeforeSave | FaultMode::DropAckAfterSave) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut probe = [0u8; 1];
+            for _ in 0..100 {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
                 }
-                let created = st.issues.last().unwrap().clone();
-                let json = serde_json::to_string(&created).unwrap();
-                let resp = format!(
-                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    json.len(),
-                    json
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-            FaultMode::None | FaultMode::ReadBackUnavailable => {
-                let id = st.next_id;
-                st.next_id += 1;
-                let created = Issue {
-                    id,
-                    title: req.title,
-                    body: req.body,
-                    label: req.label,
-                };
-                st.issues.push(created.clone());
-                let json = serde_json::to_string(&created).unwrap();
-                let resp = format!(
-                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    json.len(),
-                    json
-                );
-                let _ = stream.write_all(resp.as_bytes());
+                match stream.read(&mut probe) {
+                    Ok(0) => break, // Peer closed socket (e.g. killed by SIGKILL)
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        continue;
+                    }
+                    _ => break,
+                }
             }
         }
     }

@@ -113,26 +113,91 @@ pub fn run_protected_commit(
                     IntentPhase::ReconciledCommit,
                     prev.pre_state_hash,
                     post_hash,
-                    None,
+                    prev.matched_issue_id,
                     "idempotency key already committed in WAL; skipped duplicate dispatch".to_string(),
                 );
             }
             IntentPhase::Dispatched => {
-                // Prior process crashed mid-flight: reconcile out-of-band without re-dispatching
+                // Prior process crashed mid-flight: reconcile out-of-band without re-dispatching.
+                // Require the persisted pre-dispatch baseline so pre-existing identical records
+                // can never be falsely attributed to this attempt.
+                let Some(pre_issues) = prev.pre_state_issues.as_deref() else {
+                    let detail = "restart recovery: WAL entry missing pre-state baseline; cannot attribute record safely -> escalated fail-closed".to_string();
+                    record_phase(
+                        wal,
+                        grant,
+                        &intent_id,
+                        &prev.pre_state_hash,
+                        None,
+                        None,
+                        IntentPhase::EscalatedUncertain,
+                        &detail,
+                    );
+                    return ExecutionReceipt::finalized(
+                        intent_id,
+                        grant.idempotency_key.clone(),
+                        IntentPhase::EscalatedUncertain,
+                        prev.pre_state_hash,
+                        None,
+                        None,
+                        detail,
+                    );
+                };
+
                 return match http_get_issues(addr) {
-                    Ok(list) => {
-                        let post_hash = state_digest(&list);
-                        let found = list.iter().find(|i| {
-                            i.title == grant.create_issue.title
-                                && i.body == grant.create_issue.body
-                                && i.label == grant.create_issue.label
-                        });
-                        if let Some(issue) = found {
+                    Ok(post_issues) => {
+                        let post_hash = state_digest(&post_issues);
+
+                        // Frame-condition check across restart
+                        if let Some(violation) = check_frame_condition(grant, pre_issues, &post_issues) {
+                            record_phase(
+                                wal,
+                                grant,
+                                &intent_id,
+                                &prev.pre_state_hash,
+                                Some(pre_issues.to_vec()),
+                                None,
+                                IntentPhase::RefusedFrameViolation,
+                                &violation,
+                            );
+                            return ExecutionReceipt::finalized(
+                                intent_id,
+                                grant.idempotency_key.clone(),
+                                IntentPhase::RefusedFrameViolation,
+                                prev.pre_state_hash,
+                                Some(post_hash),
+                                None,
+                                violation,
+                            );
+                        }
+
+                        // Only consider records whose ID did NOT exist before dispatch
+                        let new_matches: Vec<&Issue> = post_issues
+                            .iter()
+                            .filter(|i| {
+                                !pre_issues.iter().any(|p| p.id == i.id)
+                                    && i.title == grant.create_issue.title
+                                    && i.body == grant.create_issue.body
+                                    && i.label == grant.create_issue.label
+                            })
+                            .collect();
+
+                        if new_matches.len() == 1 {
+                            let issue = new_matches[0];
                             let detail = format!(
-                                "restart recovery: WAL showed in-flight dispatch; out-of-band GET found issue #{} -> reconciled without re-dispatch",
+                                "restart recovery: WAL showed in-flight dispatch; out-of-band GET found new issue #{} not in pre-state baseline -> reconciled without re-dispatch",
                                 issue.id
                             );
-                            record_phase(wal, grant, &intent_id, &prev.pre_state_hash, IntentPhase::ReconciledCommit, &detail);
+                            record_phase(
+                                wal,
+                                grant,
+                                &intent_id,
+                                &prev.pre_state_hash,
+                                Some(pre_issues.to_vec()),
+                                Some(issue.id),
+                                IntentPhase::ReconciledCommit,
+                                &detail,
+                            );
                             ExecutionReceipt::finalized(
                                 intent_id,
                                 grant.idempotency_key.clone(),
@@ -142,9 +207,42 @@ pub fn run_protected_commit(
                                 Some(issue.id),
                                 detail,
                             )
+                        } else if new_matches.is_empty() {
+                            let detail = "restart recovery: WAL showed in-flight dispatch but no new matching issue appeared after pre-state baseline -> escalated without blind retry".to_string();
+                            record_phase(
+                                wal,
+                                grant,
+                                &intent_id,
+                                &prev.pre_state_hash,
+                                Some(pre_issues.to_vec()),
+                                None,
+                                IntentPhase::EscalatedUncertain,
+                                &detail,
+                            );
+                            ExecutionReceipt::finalized(
+                                intent_id,
+                                grant.idempotency_key.clone(),
+                                IntentPhase::EscalatedUncertain,
+                                prev.pre_state_hash,
+                                Some(post_hash),
+                                None,
+                                detail,
+                            )
                         } else {
-                            let detail = "restart recovery: WAL showed in-flight dispatch but target issue not found -> escalated without blind retry".to_string();
-                            record_phase(wal, grant, &intent_id, &prev.pre_state_hash, IntentPhase::EscalatedUncertain, &detail);
+                            let detail = format!(
+                                "restart recovery: ambiguous state ({} new matching issues appeared after baseline) -> escalated fail-closed",
+                                new_matches.len()
+                            );
+                            record_phase(
+                                wal,
+                                grant,
+                                &intent_id,
+                                &prev.pre_state_hash,
+                                Some(pre_issues.to_vec()),
+                                None,
+                                IntentPhase::EscalatedUncertain,
+                                &detail,
+                            );
                             ExecutionReceipt::finalized(
                                 intent_id,
                                 grant.idempotency_key.clone(),
@@ -209,6 +307,8 @@ pub fn run_protected_commit(
         target_resource: grant.target_resource.clone(),
         expected_title: grant.create_issue.title.clone(),
         pre_state_hash: pre_hash.clone(),
+        pre_state_issues: Some(pre_issues.clone()),
+        matched_issue_id: None,
         phase: IntentPhase::Prepared,
         detail: format!("authorized by {}", grant.principal),
     }) {
@@ -231,6 +331,8 @@ pub fn run_protected_commit(
         target_resource: grant.target_resource.clone(),
         expected_title: grant.create_issue.title.clone(),
         pre_state_hash: pre_hash.clone(),
+        pre_state_issues: Some(pre_issues.clone()),
+        matched_issue_id: None,
         phase: IntentPhase::Dispatched,
         detail: "single write dispatched".to_string(),
     }) {
@@ -277,7 +379,16 @@ fn verify_and_reconcile(
                 "dispatch={}; independent read-back unavailable ({err}) -> ESCALATED (no blind retry, no false success)",
                 if dispatch_res.is_ok() { "ok" } else { "dropped" }
             );
-            record_phase(wal, grant, intent_id, pre_hash, IntentPhase::EscalatedUncertain, &detail);
+            record_phase(
+                wal,
+                grant,
+                intent_id,
+                pre_hash,
+                Some(pre_issues.to_vec()),
+                None,
+                IntentPhase::EscalatedUncertain,
+                &detail,
+            );
             return ExecutionReceipt::finalized(
                 intent_id.to_string(),
                 grant.idempotency_key.clone(),
@@ -292,44 +403,26 @@ fn verify_and_reconcile(
     let post_hash = state_digest(&post_issues);
 
     // Frame-condition check: every pre-existing record must remain unmodified
-    if grant.preserve_existing_records {
-        for prev in pre_issues {
-            match post_issues.iter().find(|i| i.id == prev.id) {
-                Some(curr) if curr == prev => {}
-                Some(curr) => {
-                    let detail = format!(
-                        "frame-condition violation: existing issue #{} mutated (label '{}' -> '{}') -> REFUSED fail-closed",
-                        prev.id, prev.label, curr.label
-                    );
-                    record_phase(wal, grant, intent_id, pre_hash, IntentPhase::RefusedFrameViolation, &detail);
-                    return ExecutionReceipt::finalized(
-                        intent_id.to_string(),
-                        grant.idempotency_key.clone(),
-                        IntentPhase::RefusedFrameViolation,
-                        pre_hash.to_string(),
-                        Some(post_hash),
-                        None,
-                        detail,
-                    );
-                }
-                None => {
-                    let detail = format!(
-                        "frame-condition violation: existing issue #{} disappeared -> REFUSED fail-closed",
-                        prev.id
-                    );
-                    record_phase(wal, grant, intent_id, pre_hash, IntentPhase::RefusedFrameViolation, &detail);
-                    return ExecutionReceipt::finalized(
-                        intent_id.to_string(),
-                        grant.idempotency_key.clone(),
-                        IntentPhase::RefusedFrameViolation,
-                        pre_hash.to_string(),
-                        Some(post_hash),
-                        None,
-                        detail,
-                    );
-                }
-            }
-        }
+    if let Some(violation) = check_frame_condition(grant, pre_issues, &post_issues) {
+        record_phase(
+            wal,
+            grant,
+            intent_id,
+            pre_hash,
+            Some(pre_issues.to_vec()),
+            None,
+            IntentPhase::RefusedFrameViolation,
+            &violation,
+        );
+        return ExecutionReceipt::finalized(
+            intent_id.to_string(),
+            grant.idempotency_key.clone(),
+            IntentPhase::RefusedFrameViolation,
+            pre_hash.to_string(),
+            Some(post_hash),
+            None,
+            violation,
+        );
     }
 
     // Identify newly added matching records
@@ -358,7 +451,16 @@ fn verify_and_reconcile(
                 ),
             ),
         };
-        record_phase(wal, grant, intent_id, pre_hash, phase.clone(), &detail);
+        record_phase(
+            wal,
+            grant,
+            intent_id,
+            pre_hash,
+            Some(pre_issues.to_vec()),
+            Some(created.id),
+            phase.clone(),
+            &detail,
+        );
         return ExecutionReceipt::finalized(
             intent_id.to_string(),
             grant.idempotency_key.clone(),
@@ -386,7 +488,16 @@ fn verify_and_reconcile(
             );
         }
         let detail = "write never reached target; out-of-band read-back confirmed absence -> NOT_APPLIED (no false success)".to_string();
-        record_phase(wal, grant, intent_id, pre_hash, IntentPhase::NotApplied, &detail);
+        record_phase(
+            wal,
+            grant,
+            intent_id,
+            pre_hash,
+            Some(pre_issues.to_vec()),
+            None,
+            IntentPhase::NotApplied,
+            &detail,
+        );
         return ExecutionReceipt::finalized(
             intent_id.to_string(),
             grant.idempotency_key.clone(),
@@ -402,7 +513,16 @@ fn verify_and_reconcile(
         "unexpected target state (new_matches={}) -> ESCALATED_UNCERTAIN",
         new_matches.len()
     );
-    record_phase(wal, grant, intent_id, pre_hash, IntentPhase::EscalatedUncertain, &detail);
+    record_phase(
+        wal,
+        grant,
+        intent_id,
+        pre_hash,
+        Some(pre_issues.to_vec()),
+        None,
+        IntentPhase::EscalatedUncertain,
+        &detail,
+    );
     ExecutionReceipt::finalized(
         intent_id.to_string(),
         grant.idempotency_key.clone(),
@@ -414,11 +534,42 @@ fn verify_and_reconcile(
     )
 }
 
+fn check_frame_condition(
+    grant: &AuthorizationGrant,
+    pre_issues: &[Issue],
+    post_issues: &[Issue],
+) -> Option<String> {
+    if !grant.preserve_existing_records {
+        return None;
+    }
+    for prev in pre_issues {
+        match post_issues.iter().find(|i| i.id == prev.id) {
+            Some(curr) if curr == prev => {}
+            Some(curr) => {
+                return Some(format!(
+                    "frame-condition violation: existing issue #{} mutated (label '{}' -> '{}') -> REFUSED fail-closed",
+                    prev.id, prev.label, curr.label
+                ));
+            }
+            None => {
+                return Some(format!(
+                    "frame-condition violation: existing issue #{} disappeared -> REFUSED fail-closed",
+                    prev.id
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_phase(
     wal: &WriteAheadLog,
     grant: &AuthorizationGrant,
     intent_id: &str,
     pre_hash: &str,
+    pre_state_issues: Option<Vec<Issue>>,
+    matched_issue_id: Option<u64>,
     phase: IntentPhase,
     detail: &str,
 ) {
@@ -429,6 +580,8 @@ fn record_phase(
         target_resource: grant.target_resource.clone(),
         expected_title: grant.create_issue.title.clone(),
         pre_state_hash: pre_hash.to_string(),
+        pre_state_issues,
+        matched_issue_id,
         phase,
         detail: detail.to_string(),
     });

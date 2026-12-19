@@ -28,9 +28,17 @@ In row 2 both trackers created the issue on the first POST. The unguarded client
 
 ## What the client checks
 
-`run_protected_commit` first checks the JSON Lines log for an earlier attempt under the same `idempotency_key`. If the key was already committed, it returns `ReconciledCommit` without sending another POST. If a prior entry was left in `Dispatched` (simulating a crash mid-flight), it reads the issue list to reconcile instead of blind-retrying.
+`run_protected_commit` first checks the JSON Lines log for an earlier attempt under the same `idempotency_key`. If the key was already committed, it returns `ReconciledCommit` (preserving `matched_issue_id`) without sending another POST. If a prior entry was left in `Dispatched` (after a crash mid-flight), it reads the issue list and compares against the pre-dispatch baseline snapshot persisted in the WAL: it enforces the frame condition, filters strictly to record IDs that did not exist before dispatch, reconciles only if exactly one new matching record appeared, and escalates fail-closed (`EscalatedUncertain`) if zero or multiple new matches appear or if the WAL lacks a baseline.
 
-For a new key, it reads the issue list before sending the POST and appends `Prepared` and `Dispatched` entries to the log. If a log write fails before dispatch, it stops and returns `EscalatedUncertain` without sending a POST. After dispatch, it reads the issue list again. With `preserve_existing_records: true`, each existing issue must still be present and unchanged, and a match requires a new ID with the requested title, body and label.
+For a new key, it reads the issue list before sending the POST and appends `Prepared` and `Dispatched` entries (including the pre-dispatch snapshot) to the log with `sync_all()`. If a log write fails before dispatch, it stops and returns `EscalatedUncertain` without sending a POST. After dispatch, it reads the issue list again. With `preserve_existing_records: true`, each existing issue must still be present and unchanged, and a match requires a new ID with the requested title, body and label.
+
+## Crash and attribution tests
+
+`cargo test` runs 11 tests across three suites:
+
+- `tests/recovery_scenarios.rs` (6 tests): normal save, dropped acknowledgement after save, dropped request before save, collateral mutation and unavailable read-back, reused idempotency key, and read-only WAL failure.
+- `tests/reviewer_recovery.rs` (3 tests): verifies that restart recovery never credits an identical pre-existing issue when a request dropped before save or saved a second copy, and escalates fail-closed when two new identical issues appear concurrently.
+- `tests/process_crash_recovery.rs` (2 tests): spawns the compiled binary in `--worker` mode against a surviving loopback server, kills the first OS process with `SIGKILL` mid-flight (both after save and before save, with an identical pre-existing issue present), and verifies that a fresh OS process reconciles only the new record or escalates without re-submitting.
 
 In row 3 the server reads the first request and closes the socket before changing the list. The client sees no new match, retries once and returns `VerifiedCommit`. This is the only demo row that enables a retry for the protected client. The tests also run it with retries disabled and expect `NotApplied`.
 

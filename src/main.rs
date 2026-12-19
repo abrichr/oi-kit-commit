@@ -5,6 +5,7 @@ use oi_kit_commit::kernel::{run_protected_commit, run_unguarded_agent, Authoriza
 use oi_kit_commit::mock_gitea::{CreateIssueRequest, FaultMode, Issue, MockGiteaServer};
 use oi_kit_commit::wal::WriteAheadLog;
 use std::env;
+use std::net::SocketAddr;
 
 fn seed() -> Vec<Issue> {
     vec![Issue {
@@ -23,7 +24,36 @@ fn sample_req() -> CreateIssueRequest {
     }
 }
 
+fn run_worker_cli(args: &[String]) {
+    if args.len() != 6 {
+        eprintln!(
+            "usage: oi-kit-commit --worker <addr> <wal_path> <idempotency_key> <title> <body> <label>"
+        );
+        std::process::exit(2);
+    }
+    let addr: SocketAddr = args[0].parse().expect("valid socket address");
+    let wal = WriteAheadLog::open(&args[1]).expect("open WAL path");
+    let grant = AuthorizationGrant {
+        idempotency_key: args[2].clone(),
+        principal: "local-user".to_string(),
+        target_resource: "demo/issues".to_string(),
+        create_issue: CreateIssueRequest {
+            title: args[3].clone(),
+            body: args[4].clone(),
+            label: args[5].clone(),
+        },
+        preserve_existing_records: true,
+    };
+    let receipt = run_protected_commit(addr, &wal, &grant, false);
+    println!("{}", serde_json::to_string(&receipt).unwrap());
+}
+
 fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--worker") {
+        run_worker_cli(&args[2..]);
+        return;
+    }
     let tmp_dir = env::temp_dir().join("oi-kit-commit-demo");
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
