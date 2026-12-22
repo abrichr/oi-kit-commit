@@ -8,6 +8,7 @@
 //! Designed to plug cleanly into `oi-kit-agent`'s `Operation` / `set_message_meta` persistence model
 //! without adding external runtime dependencies or cloud credentials.
 
+pub mod fenced;
 pub mod kernel;
 pub mod mock_gitea;
 pub mod wal;

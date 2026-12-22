@@ -33,6 +33,9 @@ pub enum FaultMode {
     CollateralMutation,
     /// Independent read-back endpoint returns HTTP 503 Unavailable (outcome cannot be established).
     ReadBackUnavailable,
+    /// Server receives the POST and closes the socket without saving yet; caller later triggers
+    /// `flush_delayed_save()` to simulate a slow in-flight request finishing after an empty GET.
+    DelayedSave,
 }
 
 #[derive(Default)]
@@ -48,6 +51,8 @@ struct ServerState {
     /// If true while a fault hook is set, hold the TCP connection open until the client dies
     /// (e.g. SIGKILL) or the server shuts down.
     hold_connection_on_fault: bool,
+    /// Request received under `FaultMode::DelayedSave` that has not yet been committed to `issues`.
+    pending_delayed: Option<CreateIssueRequest>,
 }
 
 pub struct MockGiteaServer {
@@ -89,6 +94,7 @@ impl MockGiteaServer {
             write_attempts: 0,
             fault_signal,
             hold_connection_on_fault,
+            pending_delayed: None,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -126,6 +132,23 @@ impl MockGiteaServer {
     pub fn write_attempts(&self) -> usize {
         self.state.lock().unwrap().write_attempts
     }
+
+    /// Commits any pending request captured under `FaultMode::DelayedSave` and returns the
+    /// newly created issue, simulating a slow in-flight write finishing after an empty read-back.
+    pub fn flush_delayed_save(&self) -> Option<Issue> {
+        let mut st = self.state.lock().unwrap();
+        let req = st.pending_delayed.take()?;
+        let id = st.next_id;
+        st.next_id += 1;
+        let created = Issue {
+            id,
+            title: req.title,
+            body: req.body,
+            label: req.label,
+        };
+        st.issues.push(created.clone());
+        Some(created)
+    }
 }
 
 impl Drop for MockGiteaServer {
@@ -138,7 +161,7 @@ impl Drop for MockGiteaServer {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CreateIssueRequest {
     pub title: String,
     pub body: String,
@@ -237,6 +260,10 @@ fn handle_connection(
             match active_fault {
                 FaultMode::DropBeforeSave => {
                     // Do not mutate store
+                }
+                FaultMode::DelayedSave => {
+                    // Hold the write in flight and drop the socket before saving
+                    st.pending_delayed = Some(req);
                 }
                 FaultMode::DropAckAfterSave => {
                     let id = st.next_id;

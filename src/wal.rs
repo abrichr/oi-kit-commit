@@ -12,6 +12,8 @@ pub enum IntentPhase {
     Dispatched,
     VerifiedCommit,
     ReconciledCommit,
+    /// Reserved for cooperating tools that prove non-execution (e.g. fenced close).
+    /// An empty read-back alone never produces `NotApplied`.
     NotApplied,
     RefusedFrameViolation,
     EscalatedUncertain,

@@ -53,7 +53,7 @@ fn ambiguous_concurrent_identical_reports_escalate_fail_closed() {
     let wal = WriteAheadLog::open(dir.join("full.jsonl")).unwrap();
 
     // First attempt saves issue #2 and drops the response.
-    let first = run_protected_commit(srv.addr(), &wal, &grant, false);
+    let first = run_protected_commit(srv.addr(), &wal, &grant);
     assert_eq!(first.matched_issue_id, Some(2));
 
     // Simulate a second concurrent writer filing another identical issue (#3) before restart.
@@ -69,7 +69,7 @@ fn ambiguous_concurrent_identical_reports_escalate_fail_closed() {
         }
     }
 
-    let restarted = run_protected_commit(srv.addr(), &partial, &grant, false);
+    let restarted = run_protected_commit(srv.addr(), &partial, &grant);
     let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(restarted.status, IntentPhase::EscalatedUncertain);
@@ -98,7 +98,7 @@ fn check_recovery(mode: FaultMode, actual_new_id: Option<u64>) {
     let srv = MockGiteaServer::start(vec![seeded], mode);
     let dir = temp_test_dir(&format!("{mode:?}"));
     let wal = WriteAheadLog::open(dir.join("full.jsonl")).unwrap();
-    let first = run_protected_commit(srv.addr(), &wal, &grant, false);
+    let first = run_protected_commit(srv.addr(), &wal, &grant);
     assert_eq!(first.matched_issue_id, actual_new_id);
     let before_restart = srv.snapshot_issues();
     assert_eq!(
@@ -123,7 +123,7 @@ fn check_recovery(mode: FaultMode, actual_new_id: Option<u64>) {
         IntentPhase::Dispatched
     );
 
-    let restarted = run_protected_commit(srv.addr(), &partial, &grant, false);
+    let restarted = run_protected_commit(srv.addr(), &partial, &grant);
     let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(

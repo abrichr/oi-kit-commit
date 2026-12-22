@@ -44,7 +44,7 @@ fn run_worker_cli(args: &[String]) {
         },
         preserve_existing_records: true,
     };
-    let receipt = run_protected_commit(addr, &wal, &grant, false);
+    let receipt = run_protected_commit(addr, &wal, &grant);
     println!("{}", serde_json::to_string(&receipt).unwrap());
 }
 
@@ -67,14 +67,14 @@ fn main() {
     println!("{}", "-".repeat(90));
 
     let scenarios = [
-        ("1. Normal save", FaultMode::None, false),
-        ("2. Ack lost after save", FaultMode::DropAckAfterSave, false),
-        ("3. Request lost before save", FaultMode::DropBeforeSave, true),
-        ("4a. Collateral edit trap", FaultMode::CollateralMutation, false),
-        ("4b. Read-back unavailable", FaultMode::ReadBackUnavailable, false),
+        ("1. Normal save", FaultMode::None),
+        ("2. Ack lost after save", FaultMode::DropAckAfterSave),
+        ("3. Request lost before save", FaultMode::DropBeforeSave),
+        ("4a. Collateral edit trap", FaultMode::CollateralMutation),
+        ("4b. Read-back unavailable", FaultMode::ReadBackUnavailable),
     ];
 
-    for (idx, (label, fault, allow_retry)) in scenarios.iter().enumerate() {
+    for (idx, (label, fault)) in scenarios.iter().enumerate() {
         let req = sample_req();
 
         // Baseline: unguarded agent
@@ -104,7 +104,7 @@ fn main() {
             create_issue: req.clone(),
             preserve_existing_records: true,
         };
-        let receipt = run_protected_commit(s_prot.addr(), &wal, &grant, *allow_retry);
+        let receipt = run_protected_commit(s_prot.addr(), &wal, &grant);
         let prot_added = s_prot
             .snapshot_issues()
             .iter()
@@ -125,5 +125,8 @@ fn main() {
 
     println!("\nSummary: In Scenario 2 (ack lost after save), naive retry created 2 issues for 1 approval.");
     println!("         oi-kit-commit reconciled the persisted record out-of-band with 0 duplicates.");
+    println!("         In Scenario 3 (request lost before save), oi-kit-commit escalated instead of");
+    println!("         retrying on an empty search, because an uncooperative target cannot prove");
+    println!("         the first request will not still finish late (see `src/fenced.rs` for fencing).");
     println!("         In Scenarios 4a/4b, oi-kit-commit halted fail-closed instead of reporting false success.");
 }

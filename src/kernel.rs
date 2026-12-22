@@ -80,14 +80,13 @@ pub fn run_unguarded_agent(addr: SocketAddr, req: &CreateIssueRequest) -> (bool,
 /// 1. Check WAL for prior attempts with the same idempotency key (restart/reuse safety)
 /// 2. Independent pre-state snapshot + frame baseline
 /// 3. Durable WAL intent record BEFORE transport dispatch (fails closed on WAL error)
-/// 4. Single write dispatch (NEVER blind-retries after dropped ack)
+/// 4. Single write dispatch (NEVER blind-retries after dropped ack or empty lookup)
 /// 5. Independent out-of-band read-back verification + frame-condition check
-/// 6. Reconcile already-persisted write, bounded safe retry only on proven absence, or fail-closed escalation.
+/// 6. Reconcile an already-persisted write, or escalate fail-closed when absence cannot be proven.
 pub fn run_protected_commit(
     addr: SocketAddr,
     wal: &WriteAheadLog,
     grant: &AuthorizationGrant,
-    allow_retry_on_proven_absence: bool,
 ) -> ExecutionReceipt {
     let intent_id = format!("intent-{}", grant.idempotency_key);
 
@@ -357,7 +356,6 @@ pub fn run_protected_commit(
         &pre_issues,
         &pre_hash,
         dispatch_res,
-        allow_retry_on_proven_absence,
     )
 }
 
@@ -370,7 +368,6 @@ fn verify_and_reconcile(
     pre_issues: &[Issue],
     pre_hash: &str,
     dispatch_res: Result<Issue, String>,
-    allow_retry_on_proven_absence: bool,
 ) -> ExecutionReceipt {
     let post_issues = match http_get_issues(addr) {
         Ok(list) => list,
@@ -473,21 +470,10 @@ fn verify_and_reconcile(
     }
 
     if new_matches.is_empty() && dispatch_res.is_err() {
-        if allow_retry_on_proven_absence {
-            // Safe bounded single retry ONLY because out-of-band read-back proved the write never landed
-            let retry_res = http_post_issue(addr, &grant.create_issue);
-            return verify_and_reconcile(
-                addr,
-                wal,
-                grant,
-                intent_id,
-                pre_issues,
-                pre_hash,
-                retry_res,
-                false,
-            );
-        }
-        let detail = "write never reached target; out-of-band read-back confirmed absence -> NOT_APPLIED (no false success)".to_string();
+        // An empty read-back does NOT prove the original request will not still finish late.
+        // Without a cooperating tool that can fence/close the action ID, escalate fail-closed
+        // and never auto-retry on an empty lookup.
+        let detail = "dispatch failed and out-of-band read-back found no new match; an empty search cannot prove the request is not still in flight -> ESCALATED_UNCERTAIN (no blind retry)".to_string();
         record_phase(
             wal,
             grant,
@@ -495,13 +481,13 @@ fn verify_and_reconcile(
             pre_hash,
             Some(pre_issues.to_vec()),
             None,
-            IntentPhase::NotApplied,
+            IntentPhase::EscalatedUncertain,
             &detail,
         );
         return ExecutionReceipt::finalized(
             intent_id.to_string(),
             grant.idempotency_key.clone(),
-            IntentPhase::NotApplied,
+            IntentPhase::EscalatedUncertain,
             pre_hash.to_string(),
             Some(post_hash),
             None,

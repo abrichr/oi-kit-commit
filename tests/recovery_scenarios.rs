@@ -37,7 +37,7 @@ fn scenario_1_normal_save_verified() {
     let _ = std::fs::remove_file(&wal_path);
     let wal = WriteAheadLog::open(&wal_path).unwrap();
 
-    let receipt = run_protected_commit(srv.addr(), &wal, &grant("t1"), false);
+    let receipt = run_protected_commit(srv.addr(), &wal, &grant("t1"));
     assert_eq!(receipt.status, IntentPhase::VerifiedCommit);
     assert_eq!(srv.snapshot_issues().len(), 2);
     assert_eq!(receipt.matched_issue_id, Some(2));
@@ -62,7 +62,7 @@ fn scenario_2_ack_lost_after_save_naive_duplicates_protected_reconciles() {
     let _ = std::fs::remove_file(&wal_path);
     let wal = WriteAheadLog::open(&wal_path).unwrap();
 
-    let receipt = run_protected_commit(prot_srv.addr(), &wal, &grant("t2"), false);
+    let receipt = run_protected_commit(prot_srv.addr(), &wal, &grant("t2"));
     assert_eq!(receipt.status, IntentPhase::ReconciledCommit);
     assert_eq!(prot_srv.write_attempts(), 1, "must not blind-retry");
     let prot_matches = prot_srv
@@ -75,24 +75,25 @@ fn scenario_2_ack_lost_after_save_naive_duplicates_protected_reconciles() {
 }
 
 #[test]
-fn scenario_3_drop_before_save_detects_absence_and_recovers_cleanly() {
-    // Without retry: cleanly reports NotApplied (never false success)
-    let srv_no_retry = MockGiteaServer::start(seed(), FaultMode::DropBeforeSave);
+fn scenario_3_drop_before_save_escalates_without_blind_retry() {
+    // An empty read-back on an uncooperative target cannot prove the original request
+    // will not still finish late, so the kernel escalates fail-closed with 0 duplicate writes.
+    let srv = MockGiteaServer::start(seed(), FaultMode::DropBeforeSave);
     let wal_path = env::temp_dir().join("oi_kit_commit_t3a.jsonl");
     let _ = std::fs::remove_file(&wal_path);
     let wal = WriteAheadLog::open(&wal_path).unwrap();
-    let r = run_protected_commit(srv_no_retry.addr(), &wal, &grant("t3a"), false);
-    assert_eq!(r.status, IntentPhase::NotApplied);
-    assert_eq!(srv_no_retry.snapshot_issues().len(), 1);
 
-    // With bounded retry after proven absence: commits exactly once
-    let srv_retry = MockGiteaServer::start(seed(), FaultMode::DropBeforeSave);
-    let wal_path_b = env::temp_dir().join("oi_kit_commit_t3b.jsonl");
-    let _ = std::fs::remove_file(&wal_path_b);
-    let wal_b = WriteAheadLog::open(&wal_path_b).unwrap();
-    let r2 = run_protected_commit(srv_retry.addr(), &wal_b, &grant("t3b"), true);
-    assert_eq!(r2.status, IntentPhase::VerifiedCommit);
-    assert_eq!(srv_retry.snapshot_issues().len(), 2);
+    let g = grant("t3a");
+    let r = run_protected_commit(srv.addr(), &wal, &g);
+    assert_eq!(r.status, IntentPhase::EscalatedUncertain);
+    assert_eq!(srv.write_attempts(), 1);
+    assert_eq!(srv.snapshot_issues().len(), 1);
+
+    // Calling again with the same key must stay escalated and never send a second POST.
+    let r2 = run_protected_commit(srv.addr(), &wal, &g);
+    assert_eq!(r2.status, IntentPhase::EscalatedUncertain);
+    assert_eq!(srv.write_attempts(), 1);
+    assert_eq!(srv.snapshot_issues().len(), 1);
 }
 
 #[test]
@@ -102,7 +103,7 @@ fn scenario_4_collateral_mutation_and_unavailable_readback_fail_closed() {
     let wal_path_a = env::temp_dir().join("oi_kit_commit_t4a.jsonl");
     let _ = std::fs::remove_file(&wal_path_a);
     let wal_a = WriteAheadLog::open(&wal_path_a).unwrap();
-    let ra = run_protected_commit(srv_mut.addr(), &wal_a, &grant("t4a"), false);
+    let ra = run_protected_commit(srv_mut.addr(), &wal_a, &grant("t4a"));
     assert_eq!(ra.status, IntentPhase::RefusedFrameViolation);
 
     // 4b. Unverifiable read-back triggers EscalatedUncertain (never retries blindly or reports success)
@@ -110,7 +111,7 @@ fn scenario_4_collateral_mutation_and_unavailable_readback_fail_closed() {
     let wal_path_b = env::temp_dir().join("oi_kit_commit_t4b.jsonl");
     let _ = std::fs::remove_file(&wal_path_b);
     let wal_b = WriteAheadLog::open(&wal_path_b).unwrap();
-    let rb = run_protected_commit(srv_unavail.addr(), &wal_b, &grant("t4b"), false);
+    let rb = run_protected_commit(srv_unavail.addr(), &wal_b, &grant("t4b"));
     assert_eq!(rb.status, IntentPhase::EscalatedUncertain);
     assert_eq!(srv_unavail.write_attempts(), 0, "pre-write verification failed closed");
 }
@@ -123,12 +124,12 @@ fn scenario_5_reused_idempotency_key_skips_duplicate_dispatch() {
     let wal = WriteAheadLog::open(&wal_path).unwrap();
 
     let g = grant("t5-same-key");
-    let r1 = run_protected_commit(srv.addr(), &wal, &g, false);
+    let r1 = run_protected_commit(srv.addr(), &wal, &g);
     assert_eq!(r1.status, IntentPhase::VerifiedCommit);
     assert_eq!(srv.write_attempts(), 1);
 
     // Second call with the same grant and WAL must reconcile without sending another POST
-    let r2 = run_protected_commit(srv.addr(), &wal, &g, false);
+    let r2 = run_protected_commit(srv.addr(), &wal, &g);
     assert_eq!(r2.status, IntentPhase::ReconciledCommit);
     assert_eq!(srv.write_attempts(), 1, "reused key must not re-dispatch");
     assert_eq!(srv.snapshot_issues().len(), 2);
@@ -146,7 +147,7 @@ fn scenario_6_unwritable_wal_blocks_dispatch() {
     perms.set_mode(0o444);
     std::fs::set_permissions(&wal_path, perms).unwrap();
 
-    let r = run_protected_commit(srv.addr(), &wal, &grant("t6-ro"), false);
+    let r = run_protected_commit(srv.addr(), &wal, &grant("t6-ro"));
     // Restore permissions for cleanup
     let mut perms = std::fs::metadata(&wal_path).unwrap().permissions();
     perms.set_mode(0o644);
